@@ -1,0 +1,70 @@
+import { pool } from "../db.js";
+import { findNewLeads } from "../services/leadSource.js";
+import { logger } from "../lib/logger.js";
+
+export async function ingestLeads() {
+  const startedAt = new Date();
+  let inserted = 0;
+  let skipped = 0;
+
+  try {
+    const candidates = await findNewLeads();
+
+    for (const c of candidates) {
+      // ON CONFLICT on (source, source_place_id) makes this safe to re-run
+      // daily without ever creating duplicate leads from the same place_id.
+      const result = await pool.query(
+        `INSERT INTO leads (
+           business_name, trade_category, source, source_place_id,
+           contact_email, contact_phone, address, website, google_rating
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         ON CONFLICT (source, source_place_id) DO NOTHING
+         RETURNING id`,
+        [
+          c.business_name,
+          c.trade_category,
+          c.source,
+          c.source_place_id,
+          c.contact_email,
+          c.contact_phone,
+          c.address,
+          c.website,
+          c.google_rating,
+        ]
+      );
+
+      if (result.rowCount && result.rowCount > 0) inserted++;
+      else skipped++;
+    }
+
+    await pool.query(
+      `INSERT INTO run_log (job_name, status, details, started_at, finished_at)
+       VALUES ($1,$2,$3,$4,now())`,
+      ["ingestLeads", "success", JSON.stringify({ inserted, skipped }), startedAt]
+    );
+
+    logger.info({ inserted, skipped }, "Lead ingestion complete");
+  } catch (err) {
+    await pool.query(
+      `INSERT INTO run_log (job_name, status, details, started_at, finished_at)
+       VALUES ($1,$2,$3,$4,now())`,
+      [
+        "ingestLeads",
+        "failed",
+        JSON.stringify({ error: err instanceof Error ? err.message : String(err) }),
+        startedAt,
+      ]
+    );
+    throw err;
+  }
+}
+
+// Allow running directly: `npm run job:ingest`
+if (import.meta.url === `file://${process.argv[1]}`) {
+  ingestLeads()
+    .then(() => process.exit(0))
+    .catch((err) => {
+      logger.error({ err }, "ingestLeads failed");
+      process.exit(1);
+    });
+}
